@@ -24,7 +24,7 @@ GROUPS = [
                           "EXPLORE_MAX_INACTIVE_YEARS", "MIN_FREE_GB",
                           "STAGING_MIN_FREE_GB", "CONCURRENCY", "TASTE_REFRESH_MIN",
                           "MEASURE_EVERY_SEC", "LIBRARY_SCAN_ROOT",
-                          "SCAN_MAX_PROBES_PER_PASS",
+                          "SCAN_MAX_PROBES_PER_PASS", "MB_MIN_INTERVAL_S",
                           "ERROR_RETRY_DAYS", "ERROR_MAX_ATTEMPTS", "PAUSED"]),
     ("Taste weighting", ["TASTE_HALF_LIFE_DAYS", "WEIGHT_NAVIDROME", "WEIGHT_PLEX",
                          "WEIGHT_YTMUSIC"]),

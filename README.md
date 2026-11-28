@@ -206,6 +206,15 @@ This is a safety limit rather than a speed dial. Your library is reached through
 
 Files that don't fit in a pass simply wait for the next one, so the scan still finishes — it just spreads the load. At the default it works through roughly 3,000 files an hour. Only raise it if you know the server is idle.
 
+#### `MB_MIN_INTERVAL_S`
+**Minimum seconds between librarian MusicBrainz requests** · default `3.0` · 1.0 – 60.0
+
+How long the librarian waits between its own MusicBrainz API calls (favourites discography sync and the played-artist new-release watch).
+
+MusicBrainz strictly enforces 1 request per second per public IP, and Soulbeet's metadata lookups plus beets' autotagger share that same IP budget. Keeping this at 3.0 seconds leaves headroom so the librarian doesn't saturate the shared limit and starve Soulbeet into 503 rate limits.
+
+Raise it if MusicBrainz still returns 503s during heavy imports; lower it toward 1.1 only if nothing else on this IP queries MusicBrainz.
+
 #### `ERROR_RETRY_DAYS`
 **Retry errored albums after this many days (0 = never)** · default `7` · 0 – 365
 

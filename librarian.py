@@ -190,6 +190,7 @@ def load_config():
         "MEASURE_EVERY_SEC": num("MEASURE_EVERY_SEC", 300, int),
         "LIBRARY_SCAN_ROOT": (c.get("LIBRARY_SCAN_ROOT") or DEFAULT_LIBRARY_SCAN_ROOT).strip() or "auto",
         "SCAN_MAX_PROBES_PER_PASS": max(1, num("SCAN_MAX_PROBES_PER_PASS", 250, int)),
+        "MB_MIN_INTERVAL_S": max(1.0, num("MB_MIN_INTERVAL_S", 3.0, float)),
         "ERROR_RETRY_DAYS": max(0, num("ERROR_RETRY_DAYS", 7, int)),
         "ERROR_MAX_ATTEMPTS": max(1, num("ERROR_MAX_ATTEMPTS", 3, int)),
         "PAUSED": flag("PAUSED"),
@@ -1294,7 +1295,7 @@ class State:
 # Soulbeet client (auth + FLAC/lossy pipeline)
 # ----------------------------------------------------------------------------
 class BackendUnavailable(RuntimeError):
-    """Raised when Soulbeet or its upstream backend (slskd) is transiently down."""
+    """Raised when Soulbeet or an upstream backend (slskd, MusicBrainz) is transiently down."""
 
 
 _TRANSIENT_HTTP_CODES = frozenset({502, 503, 504})
@@ -1342,6 +1343,24 @@ def _iter_error_details(payload):
                     stack.append(v)
 
 
+def _iter_error_messages(payload):
+    """Yield every string stored under a 'message' key anywhere in a JSON payload."""
+    stack = [payload]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            msg = cur.get("message")
+            if isinstance(msg, str):
+                yield msg
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for v in cur:
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+
+
 def _transient_backend_reason(status_code, body_text, payload):
     """Return a short reason string if a 4xx/5xx response signals a transient backend
     outage, else None."""
@@ -1353,8 +1372,14 @@ def _transient_backend_reason(status_code, body_text, payload):
             # and back off forever.
             if det.get("code") == "backend_unreachable":
                 return "backend_unreachable"
-    if "circuit breaker is open" in (body_text or "").lower():
+    body_lower = (body_text or "").lower()
+    if "circuit breaker is open" in body_lower:
         return "circuit breaker open"
+    if "musicbrainz is unavailable" in body_lower or (
+        payload is not None
+        and any("musicbrainz is unavailable" in m.lower() for m in _iter_error_messages(payload))
+    ):
+        return "musicbrainz_unavailable"
     if status_code in _TRANSIENT_HTTP_CODES:
         return f"HTTP {status_code}"
     return None
@@ -1964,12 +1989,27 @@ class MusicBrainz:
     real Albums/EPs. The other 68 are remix singles, live broadcasts, and compilations.
     """
     BASE = "https://musicbrainz.org/ws/2"
-    MIN_INTERVAL = 1.1          # MusicBrainz enforces 1 req/sec, strictly.
+    MIN_INTERVAL = 3.0          # Default spacing; leaves IP budget for Soulbeet & beets.
+    RATE_LIMIT_BACKOFF_S = (10, 20, 30)  # Backoff schedule (s) on HTTP 503 rate limits.
 
-    def __init__(self, user_agent):
+    def __init__(self, user_agent, min_interval=None, get_cfg=None):
         self.ua = user_agent
         self.lock = threading.Lock()
         self.last = 0
+        self.min_interval = (
+            float(min_interval) if min_interval is not None else float(self.MIN_INTERVAL)
+        )
+        self.get_cfg = get_cfg
+
+    def _min_interval(self):
+        if self.get_cfg is not None:
+            try:
+                val = self.get_cfg().get("MB_MIN_INTERVAL_S")
+                if val is not None:
+                    return max(1.0, float(val))
+            except Exception:
+                pass
+        return max(1.0, float(self.min_interval))
 
     def _get(self, path, expect, **params):
         """GET with rate limiting; `expect` is the key that must be in the response.
@@ -1981,16 +2021,22 @@ class MusicBrainz:
         """
         params["fmt"] = "json"
         for attempt in range(3):
+            interval = self._min_interval()
             with self.lock:
                 dt = time.time() - self.last
-                if dt < self.MIN_INTERVAL:
-                    time.sleep(self.MIN_INTERVAL - dt)
+                if dt < interval:
+                    time.sleep(interval - dt)
                 self.last = time.time()
             try:
                 r = requests.get(f"{self.BASE}/{path}", params=params, timeout=30,
                                  headers={"User-Agent": self.ua})
                 if r.status_code == 503:        # explicit rate limit
-                    time.sleep(2 * (attempt + 1))
+                    backoff = self.RATE_LIMIT_BACKOFF_S[
+                        min(attempt, len(self.RATE_LIMIT_BACKOFF_S) - 1)
+                    ]
+                    log(f"MusicBrainz {path}: HTTP 503 rate limited; backing off {backoff}s "
+                        f"(retry {attempt + 1}/3)")
+                    time.sleep(backoff)
                     continue
                 r.raise_for_status()
                 data = r.json()
@@ -3848,8 +3894,11 @@ def main():
     secrets = load_secrets()
     state = State()
     lastfm = LastFM(secrets["LASTFM_API_KEY"])
-    mb = MusicBrainz(load_config_raw().get(
-        "MB_USER_AGENT", "music-librarian/2.0 ( https://github.com/asherflynt/music-librarian )"))
+    mb = MusicBrainz(
+        load_config_raw().get(
+            "MB_USER_AGENT", "music-librarian/2.0 ( https://github.com/asherflynt/music-librarian )"),
+        get_cfg=load_config,
+    )
     sb = Soulbeet(secrets)
 
     if not secrets.get("TAUTULLI_API_KEY"):

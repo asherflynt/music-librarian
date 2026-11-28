@@ -714,6 +714,52 @@ class TestSoulbeetTransientErrors(unittest.TestCase):
                     sb._post("/api/metadata/search/album", {})
                 self.assertNotIsInstance(ctx.exception, librarian.BackendUnavailable)
 
+    def test_post_409_musicbrainz_unavailable_raises_backend_unavailable(self):
+        cases = [
+            _mock_response(
+                409,
+                json_data={
+                    "message": "error running server function: MusicBrainz is unavailable: no answer within 15 s",
+                    "code": 409,
+                },
+            ),
+            # Case-insensitive plain text body and non-409 status
+            _mock_response(
+                500,
+                text="upstream error: musicbrainz is unavailable right now",
+            ),
+            # Message nested in JSON payload even if body_text is empty
+            _mock_response(
+                409,
+                json_data={
+                    "data": {
+                        "ServerError": {
+                            "message": "MUSICBRAINZ IS UNAVAILABLE: no answer within 15 s"
+                        }
+                    }
+                },
+                text="",
+            ),
+        ]
+        for resp in cases:
+            with self.subTest(code=resp.status_code):
+                sb = _make_session_soulbeet(post_return_value=resp)
+                with self.assertRaises(librarian.BackendUnavailable) as ctx:
+                    sb._post("/api/metadata/search/album", {})
+                self.assertIn("musicbrainz_unavailable", str(ctx.exception))
+
+    def test_post_409_folder_not_found_is_not_transient(self):
+        for resp in (
+            _mock_response(409, json_data={"message": "error running server function: Folder not found"}),
+            _mock_response(409, text="Folder not found"),
+        ):
+            with self.subTest(text=resp.text):
+                sb = _make_session_soulbeet(post_return_value=resp)
+                with self.assertRaises(requests.HTTPError) as ctx:
+                    sb._post("/api/downloads/queue", {})
+                self.assertNotIsInstance(ctx.exception, librarian.BackendUnavailable)
+                self.assertIn("Folder not found", str(ctx.exception))
+
     def test_post_401_reauthenticates_and_retries(self):
         ok_resp = _mock_response(200, json_data=[{"kind": "Album"}])
         unauth_resp = _mock_response(401, text="expired")
@@ -1127,6 +1173,167 @@ class TestSoulbeetQueueTimeouts(unittest.TestCase):
         self.assertEqual(res, {"unconfirmed": True, "timeout": 122})
         sb.login.assert_called_once()
         self.assertEqual(sb.s.post.call_count, 2)
+
+
+class TestMusicBrainzTransientAndClient(unittest.TestCase):
+    def _with_temp_state(self):
+        tmp = tempfile.TemporaryDirectory()
+        tmp_path = pathlib.Path(tmp.name)
+        patches = [
+            mock.patch.object(librarian, "DATA_DIR", tmp_path),
+            mock.patch.object(librarian, "STATE_DB", tmp_path / "state.db"),
+        ]
+        for p in patches:
+            p.start()
+        st = librarian.State()
+
+        def cleanup():
+            st.conn.close()
+            for p in reversed(patches):
+                p.stop()
+            tmp.cleanup()
+
+        self.addCleanup(cleanup)
+        return st
+
+    def test_process_candidate_409_musicbrainz_unavailable_stays_pending(self):
+        st = self._with_temp_state()
+        st.add_candidate("Air France", "No Way Down", "album", priority=50)
+        row = st.pending_candidates(limit=1)[0]
+
+        mb_409 = _mock_response(
+            409,
+            json_data={
+                "message": "error running server function: MusicBrainz is unavailable: no answer within 15 s",
+            },
+        )
+        sb = _make_session_soulbeet(post_return_value=mb_409)
+        down_ev = threading.Event()
+
+        with mock.patch.object(librarian, "navidrome_album_exists", return_value=False):
+            res = librarian.process_candidate(
+                st, sb, {"SOULBEET_USER": "u", "SOULBEET_PASS": "p"}, row, backend_down=down_ev
+            )
+
+        self.assertEqual(res, "backend_down")
+        self.assertTrue(down_ev.is_set())
+        status, attempts, priority = st.conn.execute(
+            "SELECT status, attempts, priority FROM candidates WHERE key=?", (row[0],)
+        ).fetchone()
+        self.assertEqual((status, attempts, priority), ("pending", 0, 50))
+
+    def test_process_candidate_409_folder_not_found_marks_error(self):
+        st = self._with_temp_state()
+        st.add_candidate("Air France", "No Way Down", "album", priority=50)
+        row = st.pending_candidates(limit=1)[0]
+
+        folder_409 = _mock_response(
+            409,
+            json_data={"message": "error running server function: Folder not found"},
+        )
+        sb = _make_session_soulbeet(post_return_value=folder_409)
+        down_ev = threading.Event()
+
+        with mock.patch.object(librarian, "navidrome_album_exists", return_value=False):
+            res = librarian.process_candidate(
+                st, sb, {"SOULBEET_USER": "u", "SOULBEET_PASS": "p"}, row, backend_down=down_ev
+            )
+
+        self.assertEqual(res, "error")
+        self.assertFalse(down_ev.is_set())
+        status, attempts = st.conn.execute(
+            "SELECT status, attempts FROM candidates WHERE key=?", (row[0],)
+        ).fetchone()
+        self.assertEqual((status, attempts), ("error", 1))
+
+    def test_mb_min_interval_config_and_web_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = pathlib.Path(tmp) / "config.env"
+            with mock.patch.object(librarian, "CONFIG_ENV", cfg_path):
+                self.assertEqual(librarian.load_config()["MB_MIN_INTERVAL_S"], 3.0)
+                cfg_path.write_text("MB_MIN_INTERVAL_S=4.5\n")
+                self.assertEqual(librarian.load_config()["MB_MIN_INTERVAL_S"], 4.5)
+                cfg_path.write_text("MB_MIN_INTERVAL_S=0.2\n")
+                self.assertEqual(librarian.load_config()["MB_MIN_INTERVAL_S"], 1.0)
+
+        self.assertEqual(web.SETTINGS["MB_MIN_INTERVAL_S"], ("float", 1.0, 60.0))
+        self.assertIn("MB_MIN_INTERVAL_S", web.HELP)
+
+    def test_mb_client_honours_min_interval_s(self):
+        now = [1000.0]
+        sleeps = []
+
+        def fake_time():
+            return now[0]
+
+        def fake_sleep(dt):
+            sleeps.append(dt)
+            now[0] += dt
+
+        ok_resp = _mock_response(200, json_data={"artists": []})
+        ok_resp.raise_for_status = mock.Mock()
+
+        cfg = {"MB_MIN_INTERVAL_S": 3.0}
+        mb = librarian.MusicBrainz("test-ua", get_cfg=lambda: cfg)
+
+        with mock.patch.object(librarian.time, "time", side_effect=fake_time), \
+             mock.patch.object(librarian.time, "sleep", side_effect=fake_sleep), \
+             mock.patch.object(librarian.requests, "get", return_value=ok_resp):
+            # First request needs no wait
+            self.assertEqual(mb._get("artist", "artists", query="a"), {"artists": []})
+            self.assertEqual(sleeps, [])
+
+            # 0.5s later -> sleeps remaining 2.5s for default 3.0s interval
+            now[0] += 0.5
+            self.assertEqual(mb._get("artist", "artists", query="b"), {"artists": []})
+            self.assertEqual(len(sleeps), 1)
+            self.assertAlmostEqual(sleeps[0], 2.5, places=4)
+
+            # Live config update to 5.0s takes effect on the next call
+            cfg["MB_MIN_INTERVAL_S"] = 5.0
+            now[0] += 1.0
+            self.assertEqual(mb._get("artist", "artists", query="c"), {"artists": []})
+            self.assertEqual(len(sleeps), 2)
+            self.assertAlmostEqual(sleeps[1], 4.0, places=4)
+
+            # Enough time already elapsed -> no sleep
+            now[0] += 6.0
+            self.assertEqual(mb._get("artist", "artists", query="d"), {"artists": []})
+            self.assertEqual(len(sleeps), 2)
+
+    def test_mb_client_503_backoff_and_recovery(self):
+        now = [2000.0]
+        sleeps = []
+
+        def fake_time():
+            return now[0]
+
+        def fake_sleep(dt):
+            sleeps.append(dt)
+            now[0] += dt
+
+        resp_503 = _mock_response(503, text="Rate limit exceeded")
+        resp_ok = _mock_response(200, json_data={"artists": [{"id": "mb-1"}]})
+        resp_ok.raise_for_status = mock.Mock()
+
+        mb = librarian.MusicBrainz("test-ua", min_interval=3.0)
+
+        with mock.patch.object(librarian.time, "time", side_effect=fake_time), \
+             mock.patch.object(librarian.time, "sleep", side_effect=fake_sleep), \
+             mock.patch.object(librarian.requests, "get", side_effect=[resp_503, resp_503, resp_503]):
+            res = mb._get("artist", "artists", query="radiohead")
+            self.assertIsNone(res)
+            self.assertEqual(sleeps, [10, 20, 30])
+
+        # Recovery on 3rd attempt after two 503s
+        sleeps.clear()
+        now[0] += 100.0
+        with mock.patch.object(librarian.time, "time", side_effect=fake_time), \
+             mock.patch.object(librarian.time, "sleep", side_effect=fake_sleep), \
+             mock.patch.object(librarian.requests, "get", side_effect=[resp_503, resp_503, resp_ok]):
+            res = mb._get("artist", "artists", query="radiohead")
+            self.assertEqual(res, {"artists": [{"id": "mb-1"}]})
+            self.assertEqual(sleeps, [10, 20])
 
 
 if __name__ == "__main__":
