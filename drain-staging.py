@@ -41,7 +41,12 @@ LIB_DB = "/data/beets-libraries/music/.beets_library.db"
 LIB_DIR = "/music"
 BEETS_CFG = "/config/config.yaml"
 SETTLE_SECONDS = 900  # skip staging folders modified within the last 15 minutes
+YIELD_POLL_SECONDS = 10.0  # poll interval while Soulbeet is importing
+YIELD_MAX_SECONDS = 300.0  # max wait before yielding imports for this run
 AUDIO = (".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".wma")
+_BEETS_OPTS_WITH_VALUE = frozenset({
+    "-c", "--config", "-l", "--library", "-d", "--directory", "-p", "--plugins",
+})
 
 
 def log(msg):
@@ -125,6 +130,79 @@ class Library:
         return True, f"all {len(titles)} track(s) present on disk"
 
 
+def is_beets_import_cmdline(args):
+    """True if argv represents Soulbeet's import runner or another `beet ... import`."""
+    if not args:
+        return False
+    if "# Runs one beets import" in " ".join(args):
+        return True
+    for idx, arg in enumerate(args):
+        if os.path.basename(arg) == "beet":
+            i = idx + 1
+            while i < len(args):
+                tok = args[i]
+                if tok in _BEETS_OPTS_WITH_VALUE:
+                    i += 2
+                    continue
+                if tok.startswith("-"):
+                    i += 1
+                    continue
+                return tok == "import"
+            return False
+    return False
+
+
+def soulbeet_import_active(proc_root="/proc", own_pid=None):
+    """Check /proc inside the soulbeet container for an active beets import."""
+    if own_pid is None:
+        own_pid = os.getpid()
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return False
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        if int(entry) == own_pid:
+            continue
+        try:
+            with open(os.path.join(proc_root, entry, "cmdline"), "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        args = [a.decode("utf-8", "replace") for a in raw.split(b"\x00") if a]
+        if is_beets_import_cmdline(args):
+            return True
+    return False
+
+
+def wait_for_soulbeet(poll_seconds=YIELD_POLL_SECONDS,
+                      max_seconds=YIELD_MAX_SECONDS,
+                      is_active=soulbeet_import_active,
+                      sleep_fn=time.sleep,
+                      monotonic_fn=time.monotonic):
+    """Wait while Soulbeet (or another beets import) holds the library DB.
+
+    Returns (can_import, waited). Never returns can_import=True while is_active()
+    is True.
+    """
+    if not is_active():
+        return True, False
+    start = monotonic_fn()
+    log(f"Soulbeet import active; waiting (poll {poll_seconds:.0f}s, max {max_seconds:.0f}s)…")
+    while True:
+        elapsed = monotonic_fn() - start
+        if elapsed >= max_seconds:
+            log(f"Soulbeet import still active after {elapsed:.0f}s; yielding")
+            return False, True
+        sleep_fn(min(poll_seconds, max_seconds - elapsed))
+        if not is_active():
+            log(f"Soulbeet idle after {monotonic_fn() - start:.0f}s; resuming")
+            return True, True
+
+
 def beets_import(folder, singleton):
     cmd = ["beet", "-c", BEETS_CFG, "-l", LIB_DB, "-d", LIB_DIR, "import", "-q", "-m"]
     if singleton:
@@ -166,6 +244,10 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="stop after N folders")
     ap.add_argument("--sleep", type=float, default=0.15,
                     help="pause between folders; protects the FUSE layer")
+    ap.add_argument("--yield-poll", type=float, default=YIELD_POLL_SECONDS,
+                    help="poll interval (s) while waiting for an active Soulbeet import")
+    ap.add_argument("--yield-max", type=float, default=YIELD_MAX_SECONDS,
+                    help="max seconds to wait for Soulbeet before skipping remaining imports")
     args = ap.parse_args()
 
     log("indexing beets library…")
@@ -175,8 +257,12 @@ def main():
     folders = staging_folders(DL)
     log(f"staging: {len(folders)} folder(s){'  [DRY RUN — nothing will change]' if args.dry_run else ''}")
 
-    stats = {"deleted": 0, "imported": 0, "busy": 0, "empty": 0, "kept": 0, "failed": 0}
+    stats = {
+        "deleted": 0, "imported": 0, "busy": 0, "empty": 0,
+        "kept": 0, "failed": 0, "waited": 0, "yielded": 0,
+    }
     freed = 0
+    imports_yielded = False
     for i, name in enumerate(folders, 1):
         if args.limit and i > args.limit:
             break
@@ -211,6 +297,23 @@ def main():
             freed += sz
             stats["deleted"] += 1
         else:
+            if not args.dry_run:
+                if imports_yielded:
+                    stats["yielded"] += 1
+                    continue
+                can_import, waited = wait_for_soulbeet(
+                    poll_seconds=args.yield_poll,
+                    max_seconds=args.yield_max,
+                )
+                if waited:
+                    stats["waited"] += 1
+                if not can_import:
+                    imports_yielded = True
+                    stats["yielded"] += 1
+                    log(f"[{i}/{len(folders)}] YIELD {name!r} (Soulbeet import still active; skipping remaining imports)")
+                    continue
+                if not os.path.isdir(d) or not audio_files(d):
+                    continue
             log(f"[{i}/{len(folders)}] IMPORT {name!r} ({why})")
             if not args.dry_run:
                 rc, out = beets_import(d, singleton=len(files) == 1)
@@ -234,6 +337,8 @@ def main():
     log(f"busy (active downloads):       {stats['busy']}")
     log(f"empty folders removed:         {stats['empty']}")
     log(f"kept (beets declined):         {stats['kept']}")
+    log(f"waited for Soulbeet:           {stats['waited']}")
+    log(f"yielded (Soulbeet busy):       {stats['yielded']}")
     log(f"failed:                        {stats['failed']}")
     log(f"space reclaimed:               {freed / 1073741824:.1f} GB")
     if args.dry_run:
