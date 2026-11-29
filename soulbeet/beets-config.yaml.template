@@ -8,6 +8,10 @@ pluginpath:
   - /opt/beets-plugins
   - /data/beets-plugins
 
+# SQLite lock wait (s). Soulbeet and the rescue sweep both write this library;
+# beets' 5 s default made concurrent imports fail with "database is locked".
+# Kept below Soulbeet's 3-minute no-output import timeout.
+timeout: 150.0
 plugins: musicbrainz fetchart embedart decodecheck
 
 import:
