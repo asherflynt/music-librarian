@@ -4,8 +4,10 @@ drain-staging.py and rescue-sweep.sh.
 
 import importlib.util
 import os
+import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -149,11 +151,15 @@ class TestDrainStagingYield(unittest.TestCase):
 
             class FakeLib:
                 by_album = {("artist", "album"): [("/music/01.flac", "track")]}
+                referenced_staging_dirs = set()
 
                 def verify(self, artist, album, titles):
                     if artist == "Artist" and album == "Album":
                         return True, "all 1 track(s) present on disk"
                     return False, "album not in library"
+
+                def references_folder(self, folder):
+                    return False
 
             def fake_read_tags(path):
                 if "C_VerifiedDup" in path:
@@ -184,6 +190,168 @@ class TestDrainStagingYield(unittest.TestCase):
             self.assertTrue(need_import.exists())
             self.assertTrue(need_import_2.exists())
             self.assertFalse(dup.exists())
+
+
+class TestDrainStagingSafety(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_drain_staging()
+
+    def _make_beets_db(self, db_path: Path, rows):
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, album_id INTEGER, "
+            "path BLOB, albumartist TEXT, artist TEXT, album TEXT, title TEXT)"
+        )
+        for idx, (path, aa, ar, al, ti) in enumerate(rows, 1):
+            p_blob = path.encode("utf-8") if isinstance(path, str) else path
+            conn.execute(
+                "INSERT INTO items(id, album_id, path, albumartist, artist, album, title) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (idx, idx, p_blob, aa, ar, al, ti),
+            )
+        conn.commit()
+        conn.close()
+
+    def test_staging_path_rows_never_verify(self):
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            lib_dir = tmp / "music"
+            dl_dir = tmp / "downloads"
+            other_dir = tmp / "other"
+            for d in (lib_dir, dl_dir, other_dir):
+                d.mkdir()
+
+            # 1. File existing in staging (/downloads/...)
+            stg_file = dl_dir / "StagedAlbum" / "01.flac"
+            stg_file.parent.mkdir()
+            stg_file.write_bytes(b"audio")
+
+            # 2. File existing in an unrelated dir outside LIB_DIR
+            other_file = other_dir / "01.flac"
+            other_file.write_bytes(b"audio")
+
+            # 3. Symlink inside LIB_DIR pointing out to staging
+            sym_dir = lib_dir / "SymArtist" / "SymAlbum"
+            sym_dir.mkdir(parents=True)
+            sym_file = sym_dir / "01.flac"
+            sym_file.symlink_to(stg_file)
+
+            # 4. Real file genuinely inside LIB_DIR
+            real_file = lib_dir / "RealArtist" / "RealAlbum" / "01.flac"
+            real_file.parent.mkdir(parents=True)
+            real_file.write_bytes(b"audio")
+
+            db_path = tmp / "beets.db"
+            self._make_beets_db(db_path, [
+                # Absolute staging path (the exact bug that caused data loss)
+                (str(stg_file), "StagedArtist", "StagedArtist", "StagedAlbum", "Track 1"),
+                # Relative traversal escaping LIB_DIR into downloads
+                ("../downloads/StagedAlbum/01.flac", "TravArtist", "TravArtist", "TravAlbum", "Track 1"),
+                # Absolute path outside LIB_DIR
+                (str(other_file), "OtherArtist", "OtherArtist", "OtherAlbum", "Track 1"),
+                # Symlink inside LIB_DIR resolving outside LIB_DIR
+                ("SymArtist/SymAlbum/01.flac", "SymArtist", "SymArtist", "SymAlbum", "Track 1"),
+                # Legitimate relative path inside LIB_DIR
+                ("RealArtist/RealAlbum/01.flac", "RealArtist", "RealArtist", "RealAlbum", "Track 1"),
+            ])
+
+            lib = self.mod.Library(lib_db=str(db_path), lib_dir=str(lib_dir), dl_dir=str(dl_dir))
+
+            ok, _ = lib.verify("StagedArtist", "StagedAlbum", ["Track 1"])
+            self.assertFalse(ok, "staging-path row must never verify as duplicate")
+
+            ok, _ = lib.verify("TravArtist", "TravAlbum", ["Track 1"])
+            self.assertFalse(ok, "path traversing outside LIB_DIR must never verify")
+
+            ok, _ = lib.verify("OtherArtist", "OtherAlbum", ["Track 1"])
+            self.assertFalse(ok, "path outside LIB_DIR must never verify")
+
+            ok, _ = lib.verify("SymArtist", "SymAlbum", ["Track 1"])
+            self.assertFalse(ok, "symlink resolving outside LIB_DIR must never verify")
+
+            ok, why = lib.verify("RealArtist", "RealAlbum", ["Track 1"])
+            self.assertTrue(ok, f"real library file should verify, got: {why}")
+
+            self.assertTrue(lib.references_folder(str(stg_file.parent)))
+            self.assertFalse(lib.references_folder(str(dl_dir / "UnreferencedAlbum")))
+
+    def test_referenced_staging_folder_never_deleted(self):
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            lib_dir = tmp / "music"
+            dl_dir = tmp / "downloads"
+            lib_dir.mkdir()
+            dl_dir.mkdir()
+            old_ts = time.time() - 3600
+
+            # Real library files for both AlbumA and AlbumB
+            for name in ("AlbumA", "AlbumB"):
+                lf = lib_dir / "Artist" / name / "01.flac"
+                lf.parent.mkdir(parents=True)
+                lf.write_bytes(b"lib-audio")
+
+            # 1. Referenced staging folder that ALSO has a matching library copy
+            ref_dup = dl_dir / "RefDup"
+            ref_dup.mkdir()
+            f_ref = ref_dup / "01.flac"
+            f_ref.write_bytes(b"stg-audio")
+            os.utime(f_ref, (old_ts, old_ts))
+
+            # 2. Referenced staging folder with audio only in nested subdir
+            #    (audio_files() sees empty top-level, would otherwise rmtree as empty!)
+            ref_nested = dl_dir / "RefNested"
+            (ref_nested / "Disc 1").mkdir(parents=True)
+            f_nested = ref_nested / "Disc 1" / "01.flac"
+            f_nested.write_bytes(b"nested-audio")
+            os.utime(f_nested, (old_ts, old_ts))
+
+            # 3. Unreferenced staging folder that IS a verified duplicate (should be deleted)
+            unref_dup = dl_dir / "UnrefDup"
+            unref_dup.mkdir()
+            f_unref = unref_dup / "01.flac"
+            f_unref.write_bytes(b"dup-audio")
+            os.utime(f_unref, (old_ts, old_ts))
+
+            db_path = tmp / "beets.db"
+            self._make_beets_db(db_path, [
+                ("Artist/AlbumA/01.flac", "Artist", "Artist", "AlbumA", "Track 1"),
+                ("Artist/AlbumB/01.flac", "Artist", "Artist", "AlbumB", "Track 1"),
+                (str(f_ref), "Artist", "Artist", "AlbumA", "Track 1"),
+                (str(f_nested), "Artist", "Artist", "Nested", "Track 1"),
+            ])
+
+            def fake_read_tags(path):
+                if "RefDup" in path:
+                    return "Artist", "AlbumA", "Track 1"
+                if "UnrefDup" in path:
+                    return "Artist", "AlbumB", "Track 1"
+                return None, None, None
+
+            import_calls = []
+
+            def fake_import(folder, singleton):
+                import_calls.append(folder)
+                return 0, ""
+
+            with mock.patch.object(self.mod, "DL", str(dl_dir)), \
+                 mock.patch.object(self.mod, "LIB_DIR", str(lib_dir)), \
+                 mock.patch.object(self.mod, "LIB_DB", str(db_path)), \
+                 mock.patch.object(self.mod, "read_tags", fake_read_tags), \
+                 mock.patch.object(self.mod, "beets_import", fake_import), \
+                 mock.patch("sys.argv", ["drain-staging.py", "--sleep", "0"]):
+                self.mod.main()
+
+            self.assertTrue(ref_dup.exists(), "referenced staging folder must never be deleted")
+            self.assertTrue(ref_nested.exists(), "referenced nested staging folder must never be deleted")
+            self.assertFalse(unref_dup.exists(), "unreferenced verified duplicate should be deleted")
+            self.assertEqual(import_calls, [])
+
+            # Hard guard on safe_rmtree directly
+            lib = self.mod.Library(lib_db=str(db_path), lib_dir=str(lib_dir), dl_dir=str(dl_dir))
+            with self.assertRaises(RuntimeError):
+                self.mod.safe_rmtree(str(ref_dup), lib)
+            self.assertTrue(ref_dup.exists())
 
 
 class TestRescueSweepScript(unittest.TestCase):
@@ -382,6 +550,158 @@ esac
             self.assertTrue(exec_log.exists())
             self.assertIn("Soulbeet idle after", r.stdout)
             self.assertIn("1 imported, 0 already-present, 0 busy, 0 empty, 0 skipped-recent, 1 waited-for-soulbeet, 0 failed, 0 remaining", r.stdout)
+
+    def _make_fake_sqlite(self, tmp: Path) -> Path:
+        """Minimal sqlite3 CLI shim backed by Python's stdlib sqlite3."""
+        shim = tmp / "fake-sqlite3"
+        shim.write_text(f"""#!{sys.executable}
+import sqlite3, sys
+args = sys.argv[1:]
+sep = "|"
+db = None
+sql = None
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "-readonly":
+        i += 1
+    elif a == "-cmd":
+        i += 2
+    elif a == "-separator":
+        sep = args[i + 1]
+        i += 2
+    elif db is None:
+        db = a
+        i += 1
+    else:
+        sql = a
+        i += 1
+conn = sqlite3.connect(f"file:{{db}}?mode=ro", uri=True)
+for row in conn.execute(sql):
+    print(sep.join("" if v is None else str(v) for v in row))
+""")
+        shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
+        return shim
+
+    def test_finish_interrupted_imports_moves_existing_and_caps(self):
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            dl = tmp / "downloads"
+            dl.mkdir()
+            exec_log = tmp / "exec.log"
+            now = time.time()
+
+            # Settled album 101 (2 tracks exist)
+            a1 = self._make_album(dl, "Alb1 [1111]", now - 3600, num_files=2)
+            # Settled album 102 (1 track exists, 1 track missing)
+            a2 = self._make_album(dl, "Alb2 [2222]", now - 3600, num_files=1)
+            # Settled album 103 (exists, should be skipped due to SWEEP_MAX_STAGED_MOVES=2)
+            a3 = self._make_album(dl, "Alb3 [3333]", now - 3600, num_files=1)
+            # Recent/busy album 104 (mtime within SETTLE_MINUTES -> skipped)
+            a4 = self._make_album(dl, "Alb4 [4444]", now - 60, num_files=1)
+            # Normal folder for folder loop
+            self._make_album(dl, "NormalImport [5555]", now - 3600, num_files=1)
+
+            db_path = tmp / "beets.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, album_id INTEGER, path BLOB)")
+            conn.executemany("INSERT INTO items VALUES (?, ?, ?)", [
+                (10, 101, f"/downloads/{a1.name}/01 track.flac".encode()),
+                (11, 101, f"/downloads/{a1.name}/02 track.flac".encode()),
+                (20, 102, f"/downloads/{a2.name}/01 track.flac".encode()),
+                (21, 102, f"/downloads/{a2.name}/99 missing.flac".encode()),
+                (30, 103, f"/downloads/{a3.name}/01 track.flac".encode()),
+                (40, 104, f"/downloads/{a4.name}/01 track.flac".encode()),
+                (50, 105, b"Artist/Normal/01.flac"),
+            ])
+            conn.commit()
+            conn.close()
+
+            docker_bin = self._make_fake_docker(
+                tmp,
+                top_script='    printf "PID COMMAND\\n1 /app/server/server\\n"',
+                exec_script=f'    echo "$@" >> "{exec_log}"\n    exit 0',
+            )
+            sqlite_bin = self._make_fake_sqlite(tmp)
+
+            env = os.environ.copy()
+            env.update({
+                "DL_HOST": str(dl),
+                "LIB_DB_HOST": str(db_path),
+                "SQLITE_BIN": str(sqlite_bin),
+                "SWEEP_STATE_FILE": str(tmp / "state.tsv"),
+                "LOCK": str(tmp / "sweep.lock"),
+                "DOCKER_BIN": str(docker_bin),
+                "SWEEP_MAX_STAGED_MOVES": "2",
+                "SWEEP_MAX_FOLDERS": "1",
+                "SWEEP_MAX_MINUTES": "5",
+                "SWEEP_YIELD_POLL_SECONDS": "1",
+                "SWEEP_YIELD_MAX_SECONDS": "2",
+            })
+
+            r = subprocess.run(["bash", str(RESCUE_SWEEP)], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            calls = exec_log.read_text().splitlines()
+            # First two calls must be beet move for album 101 (ids 10, 11) and album 102 (only existing id 20)
+            self.assertGreaterEqual(len(calls), 3)
+            self.assertIn(" move id:10 , id:11", calls[0])
+            self.assertIn(" move id:20", calls[1])
+            self.assertNotIn("id:21", calls[1])
+            # Third call is the folder loop's beet import (album 103 was capped, 104 was busy)
+            self.assertIn(" import ", calls[2])
+            self.assertNotIn("id:30", "\n".join(calls))
+            self.assertNotIn("id:40", "\n".join(calls))
+            self.assertIn("Interrupted imports finished: 2 moved, 0 failed", r.stdout)
+
+    def test_finish_interrupted_imports_yields_when_soulbeet_active(self):
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            dl = tmp / "downloads"
+            dl.mkdir()
+            exec_log = tmp / "exec.log"
+            now = time.time()
+            a1 = self._make_album(dl, "Alb1 [1111]", now - 3600, num_files=1)
+
+            db_path = tmp / "beets.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, album_id INTEGER, path BLOB)")
+            conn.execute(
+                "INSERT INTO items VALUES (?, ?, ?)",
+                (10, 101, f"/downloads/{a1.name}/01 track.flac".encode()),
+            )
+            conn.commit()
+            conn.close()
+
+            docker_bin = self._make_fake_docker(
+                tmp,
+                top_script=(
+                    '    printf "PID COMMAND\\n'
+                    '1 /app/server/server\\n'
+                    '42 /usr/bin/python3 -P -c # Runs one beets import: beets\\n"'
+                ),
+                exec_script=f'    echo "$@" >> "{exec_log}"\n    exit 0',
+            )
+            sqlite_bin = self._make_fake_sqlite(tmp)
+
+            env = os.environ.copy()
+            env.update({
+                "DL_HOST": str(dl),
+                "LIB_DB_HOST": str(db_path),
+                "SQLITE_BIN": str(sqlite_bin),
+                "SWEEP_STATE_FILE": str(tmp / "state.tsv"),
+                "LOCK": str(tmp / "sweep.lock"),
+                "DOCKER_BIN": str(docker_bin),
+                "SWEEP_MAX_STAGED_MOVES": "5",
+                "SWEEP_YIELD_POLL_SECONDS": "1",
+                "SWEEP_YIELD_MAX_SECONDS": "1",
+                "SWEEP_MAX_MINUTES": "5",
+            })
+
+            r = subprocess.run(["bash", str(RESCUE_SWEEP)], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertFalse(exec_log.exists(), "must never call beet move or import while Soulbeet is active")
+            self.assertIn("Soulbeet import active; waiting before [staged:album:101]", r.stdout)
+            self.assertIn("yielding until next run", r.stdout)
 
 
 if __name__ == "__main__":

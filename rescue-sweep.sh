@@ -35,18 +35,21 @@ DL_HOST="${DL_HOST:-/mnt/cluster/Media/slskd_downloads}"            # staging, a
 DL_CTR="${DL_CTR:-/downloads}"                                      # same dir, as seen inside soulbeet
 BEETS_CFG="${BEETS_CFG:-/config/config.yaml}"                       # soulbeet's beets config (in-container)
 LIB_DB="${LIB_DB:-/data/beets-libraries/music/.beets_library.db}"   # soulbeet's canonical library db (in-container)
+LIB_DB_HOST="${LIB_DB_HOST:-/mnt/cache/appdata/soulbeet/data/beets-libraries/music/.beets_library.db}"
 TARGET="${TARGET:-/music}"                                          # library destination (in-container)
 SETTLE_MINUTES="${SETTLE_MINUTES:-15}"                              # skip folders with files modified within this window
 
 SWEEP_MAX_FOLDERS="${SWEEP_MAX_FOLDERS:-40}"                        # max imports attempted per run
+SWEEP_MAX_STAGED_MOVES="${SWEEP_MAX_STAGED_MOVES:-10}"              # max interrupted-import batches to move per run
 SWEEP_MAX_MINUTES="${SWEEP_MAX_MINUTES:-15}"                        # max wall time (minutes) per run
 SWEEP_RETRY_HOURS="${SWEEP_RETRY_HOURS:-6}"                         # skip folders attempted within this window
-SWEEP_STATE_FILE="${SWEEP_STATE_FILE:-/mnt/user/appdata/librarian/sweep-state.tsv}"
+SWEEP_STATE_FILE="${SWEEP_STATE_FILE:-/mnt/cache/appdata/librarian/sweep-state.tsv}"
 SWEEP_YIELD_POLL_SECONDS="${SWEEP_YIELD_POLL_SECONDS:-10}"          # poll interval while waiting for Soulbeet
 SWEEP_YIELD_MAX_SECONDS="${SWEEP_YIELD_MAX_SECONDS:-300}"           # max seconds to wait per yield before exiting
 
 SOULBEET_CONTAINER="${SOULBEET_CONTAINER:-soulbeet}"
 DOCKER_BIN="${DOCKER_BIN:-docker}"
+SQLITE_BIN="${SQLITE_BIN:-sqlite3}"
 LOCK="${LOCK:-/tmp/librarian-rescue-sweep.lock}"
 
 if ! "$DOCKER_BIN" ps --format '{{.Names}}' | grep -qx "$SOULBEET_CONTAINER"; then
@@ -173,6 +176,100 @@ wait_for_soulbeet() {
   done
 }
 
+finish_interrupted_imports() {
+  [ -f "$LIB_DB_HOST" ] || return 0
+  command -v "$SQLITE_BIN" >/dev/null 2>&1 || return 0
+  [ "$SWEEP_MAX_STAGED_MOVES" -gt 0 ] || return 0
+
+  local dl_prefix="${DL_CTR%/}/"
+  local sql_prefix="${dl_prefix//\'/\'\'}"
+  local settle_cutoff=$((start_ts - SETTLE_MINUTES * 60))
+  local -a rows=()
+  mapfile -t rows < <(
+    "$SQLITE_BIN" -readonly -cmd ".timeout 5000" -separator $'\t' "$LIB_DB_HOST" \
+      "SELECT id, COALESCE(album_id, 0), CAST(path AS TEXT) FROM items WHERE CAST(path AS TEXT) LIKE '${sql_prefix}%' ORDER BY COALESCE(album_id, 0), id;" \
+      2>/dev/null || true
+  )
+  [ "${#rows[@]}" -gt 0 ] || return 0
+
+  local -a batch_keys=()
+  local -A batch_ids=()
+  local -A id_to_host=()
+  local row id rest aid ctr_path rel host_path mtime key
+  for row in "${rows[@]}"; do
+    [ -n "$row" ] || continue
+    id="${row%%$'\t'*}"
+    rest="${row#*$'\t'}"
+    aid="${rest%%$'\t'*}"
+    ctr_path="${rest#*$'\t'}"
+    [[ "$id" =~ ^[0-9]+$ ]] || continue
+    [[ "$ctr_path" == "${dl_prefix}"* ]] || continue
+    rel="${ctr_path#"$dl_prefix"}"
+    host_path="${DL_HOST%/}/$rel"
+    [ -f "$host_path" ] || continue
+    mtime=$(stat -c %Y "$host_path" 2>/dev/null || echo 0)
+    [ "$mtime" -lt "$settle_cutoff" ] || continue
+    if [ "$aid" != "0" ] && [[ "$aid" =~ ^[0-9]+$ ]]; then
+      key="album:$aid"
+    else
+      key="item:$id"
+    fi
+    if [ -z "${batch_ids["$key"]:-}" ]; then
+      batch_keys+=("$key")
+      batch_ids["$key"]="$id"
+    else
+      batch_ids["$key"]+=" $id"
+    fi
+    id_to_host["$id"]="$host_path"
+  done
+  [ "${#batch_keys[@]}" -gt 0 ] || return 0
+
+  local attempted_moves=0
+  local -a query_args=()
+  local item_id live_count out rc
+  for key in "${batch_keys[@]}"; do
+    if [ "$attempted_moves" -ge "$SWEEP_MAX_STAGED_MOVES" ]; then
+      echo "[$(date +%H:%M:%S)] Reached max staged-move cap ($SWEEP_MAX_STAGED_MOVES)"
+      break
+    fi
+    if [ "$(date +%s)" -ge "$deadline_ts" ]; then
+      echo "[$(date +%H:%M:%S)] Reached max wall time (${SWEEP_MAX_MINUTES}m) during interrupted-import moves"
+      break
+    fi
+    if ! wait_for_soulbeet "staged:$key"; then
+      yielded_early=1
+      break
+    fi
+
+    query_args=()
+    live_count=0
+    for item_id in ${batch_ids["$key"]}; do
+      [ -f "${id_to_host["$item_id"]}" ] || continue
+      if [ "$live_count" -gt 0 ]; then
+        query_args+=(",")
+      fi
+      query_args+=("id:$item_id")
+      live_count=$((live_count + 1))
+    done
+    [ "$live_count" -gt 0 ] || continue
+
+    attempted_moves=$((attempted_moves + 1))
+    out=$("$DOCKER_BIN" exec "$SOULBEET_CONTAINER" beet -c "$BEETS_CFG" -l "$LIB_DB" -d "$TARGET" \
+            move "${query_args[@]}" 2>&1); rc=$?
+    if [ "$rc" -eq 0 ]; then
+      staged_moved=$((staged_moved + 1))
+      echo "moved interrupted import: $key ($live_count items)"
+    else
+      staged_move_failed=$((staged_move_failed + 1))
+      echo "FAILED move [$key]: $(echo "$out" | tail -2)"
+    fi
+  done
+
+  if [ "$attempted_moves" -gt 0 ]; then
+    echo "Interrupted imports finished: $staged_moved moved, $staged_move_failed failed"
+  fi
+}
+
 load_state
 trap save_state EXIT
 
@@ -188,8 +285,14 @@ mapfile -d '' -t sorted_entries < <(
 total=${#sorted_entries[@]}
 imported=0; already_present=0; busy=0; empty=0; skipped_recent=0
 waited_for_soulbeet=0; failed=0; attempted=0; processed=0
+staged_moved=0; staged_move_failed=0; yielded_early=0
+
+finish_interrupted_imports
 
 for entry in "${sorted_entries[@]}"; do
+  if [ "$yielded_early" -eq 1 ]; then
+    break
+  fi
   if [ "$attempted" -ge "$SWEEP_MAX_FOLDERS" ]; then
     echo "[$(date +%H:%M:%S)] Reached max folders cap ($SWEEP_MAX_FOLDERS); exiting"
     break

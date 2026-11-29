@@ -95,39 +95,115 @@ def read_tags(path):
         return None, None, None
 
 
+def _is_within(path, root, allow_equal=False):
+    """True if normalized path is inside root (pure path math, no stat)."""
+    try:
+        p = os.path.normpath(os.path.abspath(path))
+        r = os.path.normpath(os.path.abspath(root))
+        if os.path.commonpath([p, r]) != r:
+            return False
+        return True if allow_equal else p != r
+    except ValueError:
+        return False
+
+
+def _is_resolved_within(path, root, allow_equal=False):
+    """True if symlink-resolved path is inside resolved root."""
+    try:
+        rp = os.path.realpath(path)
+        rr = os.path.realpath(root)
+        if os.path.commonpath([rp, rr]) != rr:
+            return False
+        return True if allow_equal else rp != rr
+    except ValueError:
+        return False
+
+
 class Library:
     """Read-only view of the beets library, indexed for fast lookup."""
 
-    def __init__(self):
+    def __init__(self, lib_db=None, lib_dir=None, dl_dir=None):
+        db_path = lib_db if lib_db is not None else LIB_DB
+        self.lib_dir = os.path.normpath(os.path.abspath(lib_dir if lib_dir is not None else LIB_DIR))
+        self.lib_dir_real = os.path.realpath(self.lib_dir)
+        self.dl_dir = os.path.normpath(os.path.abspath(dl_dir if dl_dir is not None else DL))
+        self.dl_dir_real = os.path.realpath(self.dl_dir)
+
         # Read-only: this db is live and soulbeet writes to it. We must never lock it.
-        self.conn = sqlite3.connect(f"file:{LIB_DB}?mode=ro", uri=True, timeout=30)
+        self.conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
         self.by_album = {}
+        # Rows pointing outside the library root (e.g. interrupted imports whose
+        # paths are still under /downloads/...). Never counted as present in the
+        # library, and tracked so drain never deletes any staging folder they point into.
+        self.external_paths = []
+        self.referenced_staging_dirs = set()
+
         for path, aa, ar, al, ti in self.conn.execute(
                 "SELECT path, albumartist, artist, album, title FROM items"):
             p = path.decode("utf-8", "surrogateescape") if isinstance(path, bytes) else str(path)
-            # beets stores paths RELATIVE to the library root ("Artist/Album/01 x.flac"),
-            # not absolute. Checking them as-is resolves against the cwd, so every
-            # existence check silently fails and no duplicate is ever confirmed --
-            # which would have re-imported the entire 2,000-folder backlog instead.
-            if not p.startswith("/"):
-                p = os.path.join(LIB_DIR, p)
+            # beets stores normal paths RELATIVE to the library root ("Artist/Album/01 x.flac"),
+            # not absolute. Interrupted imports can leave absolute staging paths ("/downloads/...")
+            # in the DB; those must never count as present in the library.
+            if p.startswith("/"):
+                full = os.path.normpath(p)
+            else:
+                full = os.path.normpath(os.path.join(self.lib_dir, p))
+
+            if not _is_within(full, self.lib_dir):
+                self.external_paths.append(full)
+                real_full = os.path.realpath(full)
+                if real_full != full:
+                    self.external_paths.append(real_full)
+                for cand, root in ((full, self.dl_dir), (real_full, self.dl_dir_real)):
+                    if _is_within(cand, root):
+                        top = os.path.relpath(cand, root).split(os.sep, 1)[0]
+                        if top and top != ".":
+                            self.referenced_staging_dirs.add(top)
+                continue
+
             for artist in (aa, ar):
                 if not artist or not al:
                     continue
-                self.by_album.setdefault((norm(artist), norm(al)), []).append((p, norm(ti)))
+                self.by_album.setdefault((norm(artist), norm(al)), []).append((full, norm(ti)))
+
+    def _is_present_in_library(self, p):
+        """True only if p exists on disk AND resolves strictly inside the library root."""
+        if not os.path.exists(p):
+            return False
+        return _is_resolved_within(p, self.lib_dir_real)
 
     def verify(self, artist, album, titles):
-        """True only if every staged track is in the library AND its file is on disk."""
+        """True only if every staged track is in the library (inside LIB_DIR) AND on disk."""
         items = self.by_album.get((norm(artist), norm(album)))
         if not items:
             return False, "album not in library"
-        live = {t for p, t in items if os.path.exists(p)}
+        live = {t for p, t in items if self._is_present_in_library(p)}
         if not live:
             return False, "library rows exist but their files are missing"
         missing = [t for t in titles if norm(t) not in live]
         if missing:
             return False, f"{len(missing)}/{len(titles)} track(s) not in library"
         return True, f"all {len(titles)} track(s) present on disk"
+
+    def references_folder(self, folder):
+        """True if any beets DB row points at a file inside folder."""
+        norm_d = os.path.normpath(os.path.abspath(folder))
+        real_d = os.path.realpath(folder)
+        if os.path.dirname(norm_d) == self.dl_dir and os.path.basename(norm_d) in self.referenced_staging_dirs:
+            return True
+        if os.path.dirname(real_d) == self.dl_dir_real and os.path.basename(real_d) in self.referenced_staging_dirs:
+            return True
+        for p in self.external_paths:
+            if _is_within(p, norm_d, allow_equal=True) or _is_within(p, real_d, allow_equal=True):
+                return True
+        return False
+
+
+def safe_rmtree(folder, lib):
+    """Delete a staging folder, refusing if any beets row references a file inside it."""
+    if lib is not None and lib.references_folder(folder):
+        raise RuntimeError(f"refusing to delete staging folder referenced by beets DB: {folder}")
+    shutil.rmtree(folder, ignore_errors=True)
 
 
 def is_beets_import_cmdline(args):
@@ -252,13 +328,14 @@ def main():
 
     log("indexing beets library…")
     lib = Library()
-    log(f"library: {len(lib.by_album)} (artist, album) key(s)")
+    log(f"library: {len(lib.by_album)} (artist, album) key(s)"
+        f" ({len(lib.referenced_staging_dirs)} staging folder(s) referenced by beets)")
 
     folders = staging_folders(DL)
     log(f"staging: {len(folders)} folder(s){'  [DRY RUN — nothing will change]' if args.dry_run else ''}")
 
     stats = {
-        "deleted": 0, "imported": 0, "busy": 0, "empty": 0,
+        "deleted": 0, "imported": 0, "busy": 0, "empty": 0, "referenced": 0,
         "kept": 0, "failed": 0, "waited": 0, "yielded": 0,
     }
     freed = 0
@@ -270,13 +347,18 @@ def main():
         if is_busy(d):
             stats["busy"] += 1
             continue
+        if lib.references_folder(d):
+            log(f"[{i}/{len(folders)}] PROTECTED {name!r} "
+                "(beets DB references files in this staging folder; refusing to delete)")
+            stats["referenced"] += 1
+            continue
         files = audio_files(d)
 
         if not files:
             # No audio at all: nothing to import and nothing to lose.
             stats["empty"] += 1
             if not args.dry_run:
-                shutil.rmtree(d, ignore_errors=True)
+                safe_rmtree(d, lib)
             continue
 
         artist, album, _ = read_tags(files[0])
@@ -293,7 +375,7 @@ def main():
             log(f"[{i}/{len(folders)}] DUPLICATE {artist} — {album} ({why}); "
                 f"freeing {sz / 1048576:.0f} MB")
             if not args.dry_run:
-                shutil.rmtree(d, ignore_errors=True)
+                safe_rmtree(d, lib)
             freed += sz
             stats["deleted"] += 1
         else:
@@ -320,7 +402,7 @@ def main():
                 if not os.path.isdir(d):
                     stats["imported"] += 1          # moved into the library
                 elif not audio_files(d):
-                    shutil.rmtree(d, ignore_errors=True)
+                    safe_rmtree(d, lib)
                     stats["imported"] += 1
                 else:
                     # Still here: beets declined (duplicate it won't re-add, or a
@@ -335,6 +417,7 @@ def main():
     log(f"deleted (verified duplicates): {stats['deleted']}")
     log(f"imported into library:         {stats['imported']}")
     log(f"busy (active downloads):       {stats['busy']}")
+    log(f"protected (beets-referenced):  {stats['referenced']}")
     log(f"empty folders removed:         {stats['empty']}")
     log(f"kept (beets declined):         {stats['kept']}")
     log(f"waited for Soulbeet:           {stats['waited']}")
